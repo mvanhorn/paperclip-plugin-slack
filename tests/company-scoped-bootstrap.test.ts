@@ -809,3 +809,333 @@ describe("confirmation credential diagnostic ownership", () => {
     } finally { vi.unstubAllGlobals(); }
   });
 });
+
+describe("confirmation API key resolution caching", () => {
+  const countApiKeyResolves = (host: ReturnType<typeof buildHost>) =>
+    host.ctx.secrets.resolve.mock.calls.filter((call: any[]) => call[1]?.configPath === "paperclipApiKeyRef").length;
+
+  it("resolves paperclipApiKeyRef once across bootstrap and repeated multi-issue scans within TTL", async () => {
+    const host = buildHost();
+    const jobs = new Map<string, Function>();
+    host.ctx.jobs.register.mockImplementation((key: string, fn: Function) => jobs.set(key, fn));
+    const issues = Array.from({ length: 25 }, (_, i) => ({
+      id: `issue-${i + 1}`,
+      companyId: COMPANY_A,
+      title: `Issue ${i + 1}`,
+      status: "in_progress",
+    }));
+    const fetchMock = vi.fn(async (url: string) => ({
+      ok: true,
+      status: 200,
+      json: async () => (url.includes("/interactions") ? [] : issues),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await definition().setup(host.ctx);
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      expect(countApiKeyResolves(host)).toBe(1);
+
+      const job = jobs.get("check-issue-interactions")!;
+      await job();
+      await job();
+
+      // 2 scans * (1 list + 25 issue interaction fetches) = 52 API calls, still only 1 secret resolution
+      expect(fetchMock).toHaveBeenCalledTimes(52);
+      expect(countApiKeyResolves(host)).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("re-resolves once per scan after the cache TTL expires instead of per API call", async () => {
+    vi.useFakeTimers();
+    const host = buildHost();
+    const jobs = new Map<string, Function>();
+    host.ctx.jobs.register.mockImplementation((key: string, fn: Function) => jobs.set(key, fn));
+    const issues = Array.from({ length: 10 }, (_, i) => ({
+      id: `issue-${i + 1}`,
+      companyId: COMPANY_A,
+      title: `Issue ${i + 1}`,
+      status: "todo",
+    }));
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => ({
+      ok: true,
+      status: 200,
+      json: async () => (url.includes("/interactions") ? [] : issues),
+    })));
+    try {
+      await definition().setup(host.ctx);
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      const job = jobs.get("check-issue-interactions")!;
+      await job();
+      expect(countApiKeyResolves(host)).toBe(1);
+
+      vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+      await job();
+      // Only 1 refresh for the whole 10-issue scan (list + 10 interaction calls), not 12
+      expect(countApiKeyResolves(host)).toBe(2);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("invalidates cached API key on config redelivery", async () => {
+    const host = buildHost();
+    const jobs = new Map<string, Function>();
+    host.ctx.jobs.register.mockImplementation((key: string, fn: Function) => jobs.set(key, fn));
+    let currentKey = "key-v1";
+    host.ctx.secrets.resolve.mockImplementation(async (_ref: unknown, options: { configPath: string }) => {
+      if (options.configPath === "paperclipApiKeyRef") return currentKey;
+      return options.configPath === "slackSigningSecretRef" ? "signing-secret" : "xoxb-token";
+    });
+    const seenAuthHeaders: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      seenAuthHeaders.push(new Headers(init?.headers).get("Authorization") ?? "");
+      return { ok: true, status: 200, json: async () => [] };
+    }));
+    try {
+      await definition().setup(host.ctx);
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      await jobs.get("check-issue-interactions")!();
+
+      currentKey = "key-v2";
+      // Keep the same secretId to verify explicit cache invalidation on config redelivery
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      await jobs.get("check-issue-interactions")!();
+
+      expect(seenAuthHeaders).toEqual(["Bearer key-v1", "Bearer key-v2"]);
+      expect(countApiKeyResolves(host)).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("refreshes the cached key and retries once on HTTP 401 when the secret rotated without a config save", async () => {
+    const host = buildHost();
+    const jobs = new Map<string, Function>();
+    host.ctx.jobs.register.mockImplementation((key: string, fn: Function) => jobs.set(key, fn));
+    let currentKey = "stale-key";
+    host.ctx.secrets.resolve.mockImplementation(async (_ref: unknown, options: { configPath: string }) => {
+      if (options.configPath === "paperclipApiKeyRef") return currentKey;
+      return options.configPath === "slackSigningSecretRef" ? "signing-secret" : "xoxb-token";
+    });
+    const issues = [
+      { id: "issue-1", companyId: COMPANY_A, title: "Issue 1", status: "todo" },
+      { id: "issue-2", companyId: COMPANY_A, title: "Issue 2", status: "todo" },
+    ];
+    const authHeaders: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const auth = new Headers(init?.headers).get("Authorization") ?? "";
+      authHeaders.push(auth);
+      if (auth === "Bearer stale-key") {
+        return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+      }
+      return { ok: true, status: 200, json: async () => (url.includes("/interactions") ? [] : issues) };
+    }));
+    try {
+      await definition().setup(host.ctx);
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      expect(countApiKeyResolves(host)).toBe(1);
+
+      // Secret rotates in Paperclip without re-saving plugin config
+      currentKey = "fresh-key";
+      await jobs.get("check-issue-interactions")!();
+
+      // First call gets 401 -> force-refreshes once -> retries list -> both issue fetches use fresh-key
+      expect(countApiKeyResolves(host)).toBe(2);
+      expect(authHeaders).toEqual([
+        "Bearer stale-key",
+        "Bearer fresh-key",
+        "Bearer fresh-key",
+        "Bearer fresh-key",
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("coalesces overlapping secret lookups and rate-limits repeated 401 refreshes", async () => {
+    const host = buildHost();
+    const jobs = new Map<string, Function>();
+    host.ctx.jobs.register.mockImplementation((key: string, fn: Function) => jobs.set(key, fn));
+    let resolveDeferred: ((v: string) => void) | null = null;
+    let firstBootstrap = true;
+    host.ctx.secrets.resolve.mockImplementation(async (_ref: unknown, options: { configPath: string }) => {
+      if (options.configPath !== "paperclipApiKeyRef") {
+        return options.configPath === "slackSigningSecretRef" ? "signing-secret" : "xoxb-token";
+      }
+      if (firstBootstrap) {
+        firstBootstrap = false;
+        return "revoked-key";
+      }
+      return new Promise<string>((resolve) => {
+        resolveDeferred = resolve;
+      });
+    });
+
+    const issues = [
+      { id: "issue-1", companyId: COMPANY_A, title: "Issue 1", status: "todo" },
+      { id: "issue-2", companyId: COMPANY_A, title: "Issue 2", status: "todo" },
+      { id: "issue-3", companyId: COMPANY_A, title: "Issue 3", status: "todo" },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/interactions")) {
+        return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+      }
+      return { ok: true, status: 200, json: async () => issues };
+    }));
+    try {
+      await definition().setup(host.ctx);
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      expect(countApiKeyResolves(host)).toBe(1);
+
+      // Run scan where all 3 issue interaction calls return 401 and secret still holds revoked-key
+      const scanPromise = jobs.get("check-issue-interactions")!();
+      await new Promise((r) => setTimeout(r, 10));
+      resolveDeferred?.("revoked-key");
+      await scanPromise;
+
+      // Cooldown prevents 401 on issues 2 and 3 from triggering extra secret resolutions
+      expect(countApiKeyResolves(host)).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shares an in-flight 401 refresh and reuses the refreshed cached key for overlapping requests during rotation", async () => {
+    const host = buildHost();
+    const jobs = new Map<string, Function>();
+    host.ctx.jobs.register.mockImplementation((key: string, fn: Function) => jobs.set(key, fn));
+
+    let resolveRefresh: ((v: string) => void) | null = null;
+    let firstBootstrap = true;
+    host.ctx.secrets.resolve.mockImplementation(async (_ref: unknown, options: { configPath: string }) => {
+      if (options.configPath !== "paperclipApiKeyRef") {
+        return options.configPath === "slackSigningSecretRef" ? "signing-secret" : "xoxb-token";
+      }
+      if (firstBootstrap) {
+        firstBootstrap = false;
+        return "stale-key";
+      }
+      return new Promise<string>((resolve) => {
+        resolveRefresh = resolve;
+      });
+    });
+
+    // Release 3rd overlapping request's 401 only after the refresh has already finished
+    let releaseLate401: (() => void) | null = null;
+    const late401Gate = new Promise<void>((resolve) => {
+      releaseLate401 = resolve;
+    });
+    let staleRequests = 0;
+    const retriedFreshCalls: string[] = [];
+
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const auth = new Headers(init?.headers).get("Authorization") ?? "";
+      if (auth === "Bearer stale-key") {
+        staleRequests += 1;
+        if (staleRequests === 3) {
+          await late401Gate;
+        }
+        return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+      }
+      retriedFreshCalls.push(url);
+      return { ok: true, status: 200, json: async () => [] };
+    }));
+
+    try {
+      await definition().setup(host.ctx);
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      expect(countApiKeyResolves(host)).toBe(1);
+
+      const job = jobs.get("check-issue-interactions")!;
+      // Start 3 overlapping scans that all send stale-key before rotation completes
+      const scan1 = job();
+      const scan2 = job();
+      const scan3 = job();
+
+      // Wait until scan1 and scan2 both hit 401 and scan1 starts the single refresh lookup
+      await new Promise((r) => setTimeout(r, 15));
+      expect(resolveRefresh).not.toBeNull();
+      expect(countApiKeyResolves(host)).toBe(2);
+
+      // Complete the shared refresh: scan1 and scan2 both retry with fresh-key
+      resolveRefresh!("fresh-key");
+      await Promise.all([scan1, scan2]);
+
+      // Now scan3's in-flight request returns 401 within cooldown; it must reuse fresh-key from cache and retry
+      releaseLate401!();
+      await scan3;
+
+      expect(countApiKeyResolves(host)).toBe(2);
+      expect(retriedFreshCalls).toHaveLength(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("still enforces refresh cooldown after a failed refresh lookup", async () => {
+    const host = buildHost();
+    const jobs = new Map<string, Function>();
+    host.ctx.jobs.register.mockImplementation((key: string, fn: Function) => jobs.set(key, fn));
+    let firstBootstrap = true;
+    host.ctx.secrets.resolve.mockImplementation(async (_ref: unknown, options: { configPath: string }) => {
+      if (options.configPath !== "paperclipApiKeyRef") {
+        return options.configPath === "slackSigningSecretRef" ? "signing-secret" : "xoxb-token";
+      }
+      if (firstBootstrap) {
+        firstBootstrap = false;
+        return "revoked-key";
+      }
+      throw new Error("secret store temporarily unavailable");
+    });
+
+    const issues = [
+      { id: "issue-1", companyId: COMPANY_A, title: "Issue 1", status: "todo" },
+      { id: "issue-2", companyId: COMPANY_A, title: "Issue 2", status: "todo" },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/interactions")) {
+        return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+      }
+      return { ok: true, status: 200, json: async () => issues };
+    }));
+    try {
+      await definition().setup(host.ctx);
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      expect(countApiKeyResolves(host)).toBe(1);
+
+      await jobs.get("check-issue-interactions")!();
+
+      // Only 1 refresh attempt after bootstrap even though both issues returned 401 and the refresh failed
+      expect(countApiKeyResolves(host)).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
