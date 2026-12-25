@@ -116,6 +116,7 @@ let socketModeClient: SlackSocketModeClient | null = null;
 let slackSigningSecret: string | null = null;
 
 const PAPERCLIP_API_KEY_CACHE_TTL_MS = 5 * 60 * 1000;
+const PAPERCLIP_API_KEY_AUTH_REFRESH_COOLDOWN_MS = 30 * 1000;
 
 type PaperclipApiKeyCacheEntry = {
   companyId: string;
@@ -124,7 +125,24 @@ type PaperclipApiKeyCacheEntry = {
   resolvedAt: number;
 };
 
+type PaperclipApiKeyPendingLookup = {
+  companyId: string;
+  secretId: string;
+  generation: number;
+  promise: Promise<string>;
+};
+
 let paperclipApiKeyCache: PaperclipApiKeyCacheEntry | null = null;
+let paperclipApiKeyPending: PaperclipApiKeyPendingLookup | null = null;
+let paperclipApiKeyCacheGeneration = 0;
+let paperclipApiKeyLastAuthRefreshAt = 0;
+
+function invalidatePaperclipApiKeyCache(): void {
+  paperclipApiKeyCacheGeneration += 1;
+  paperclipApiKeyCache = null;
+  paperclipApiKeyPending = null;
+  paperclipApiKeyLastAuthRefreshAt = 0;
+}
 
 /**
  * The single ordered critical section every configuration delivery runs inside.
@@ -163,7 +181,7 @@ export function _resetRuntimeForTests(): void {
   pluginToken = undefined as unknown as string;
   pluginConfig = undefined as unknown as SlackConfig;
   slackSigningSecret = null;
-  paperclipApiKeyCache = null;
+  invalidatePaperclipApiKeyCache();
   runtimeHealth = {
     status: "degraded",
     message: "Waiting for company-scoped configuration from the host",
@@ -409,7 +427,7 @@ async function bootstrapRuntime(
   // setBaseUrl only here keeps a failed refresh from mutating global state the
   // retained old runtime would be inconsistent with (F6).
   runtime = rt;
-  paperclipApiKeyCache = null;
+  invalidatePaperclipApiKeyCache();
   if (config.paperclipBaseUrl) setBaseUrl(config.paperclipBaseUrl);
   pluginToken = token;
   pluginConfig = config;
@@ -844,31 +862,70 @@ async function resolvePaperclipApiKey(
       return paperclipApiKeyCache.key;
     }
     if (
-      options.forceRefresh &&
-      paperclipApiKeyCache &&
-      paperclipApiKeyCache.companyId === companyId &&
-      paperclipApiKeyCache.secretId === secretId
+      !options.forceRefresh &&
+      paperclipApiKeyPending &&
+      paperclipApiKeyPending.companyId === companyId &&
+      paperclipApiKeyPending.secretId === secretId &&
+      paperclipApiKeyPending.generation === paperclipApiKeyCacheGeneration
     ) {
-      paperclipApiKeyCache = null;
+      return paperclipApiKeyPending.promise;
     }
-    try {
-      const key = await ctx.secrets.resolve(ref as unknown as string, { companyId, configPath: "paperclipApiKeyRef" });
-      if (key) {
-        paperclipApiKeyCache = {
-          companyId,
-          secretId,
-          key,
-          resolvedAt: Date.now(),
-        };
-        if (runtimeHealth.details?.issue === "slack-confirmation-api-key-unresolved") {
-          setRuntimeHealth({ status: "ok" });
-        }
-        return key;
+    if (options.forceRefresh) {
+      paperclipApiKeyCacheGeneration += 1;
+      if (
+        paperclipApiKeyCache &&
+        paperclipApiKeyCache.companyId === companyId &&
+        paperclipApiKeyCache.secretId === secretId
+      ) {
+        paperclipApiKeyCache = null;
       }
-    } catch (err) {
-      ctx.logger.warn("Unable to resolve Paperclip API key secret reference", {
-        error: redactSecretRefs(String(err), config.paperclipApiKeyRef), companyId,
-      });
+      paperclipApiKeyPending = null;
+    }
+
+    const generation = paperclipApiKeyCacheGeneration;
+    const lookupPromise = (async (): Promise<string> => {
+      try {
+        const key = await ctx.secrets.resolve(ref as unknown as string, { companyId, configPath: "paperclipApiKeyRef" });
+        if (key) {
+          if (paperclipApiKeyCacheGeneration === generation) {
+            paperclipApiKeyCache = {
+              companyId,
+              secretId,
+              key,
+              resolvedAt: Date.now(),
+            };
+          }
+          if (runtimeHealth.details?.issue === "slack-confirmation-api-key-unresolved") {
+            setRuntimeHealth({ status: "ok" });
+          }
+          return key;
+        }
+      } catch (err) {
+        ctx.logger.warn("Unable to resolve Paperclip API key secret reference", {
+          error: redactSecretRefs(String(err), config.paperclipApiKeyRef), companyId,
+        });
+      }
+      if (config.notifyOnRequestConfirmationCreated === true &&
+          (runtimeHealth.status === "ok" || runtimeHealth.details?.issue === "slack-confirmation-api-key-unresolved")) {
+        degradeHealth("Issue-thread confirmations are enabled but paperclipApiKeyRef is missing or could not be resolved. Configure a Paperclip API key secret reference.",
+          "slack-confirmation-api-key-unresolved", { companyId });
+      }
+      return "";
+    })();
+
+    const pendingEntry: PaperclipApiKeyPendingLookup = {
+      companyId,
+      secretId,
+      generation,
+      promise: lookupPromise,
+    };
+    paperclipApiKeyPending = pendingEntry;
+    try {
+      return await lookupPromise;
+    } finally {
+      if (paperclipApiKeyPending === pendingEntry) {
+        paperclipApiKeyPending = null;
+      }
     }
   }
   if (config.notifyOnRequestConfirmationCreated === true &&
@@ -909,10 +966,14 @@ async function fetchPaperclipApi(
 
   const response = await fetch(url, { ...init, headers: buildHeaders(apiKey) });
   if (response.status === 401 || response.status === 403) {
-    const refreshed = await resolvePaperclipApiKey(ctx, config, companyId, { forceRefresh: true });
-    if (refreshed && refreshed !== apiKey) {
-      options.onApiKeyRefreshed?.(refreshed);
-      return fetch(url, { ...init, headers: buildHeaders(refreshed) });
+    const now = Date.now();
+    if (now - paperclipApiKeyLastAuthRefreshAt >= PAPERCLIP_API_KEY_AUTH_REFRESH_COOLDOWN_MS) {
+      paperclipApiKeyLastAuthRefreshAt = now;
+      const refreshed = await resolvePaperclipApiKey(ctx, config, companyId, { forceRefresh: true });
+      if (refreshed && refreshed !== apiKey) {
+        options.onApiKeyRefreshed?.(refreshed);
+        return fetch(url, { ...init, headers: buildHeaders(refreshed) });
+      }
     }
   }
   return response;
@@ -2426,7 +2487,7 @@ const plugin = definePlugin({
   async onShutdown(): Promise<void> {
     socketModeClient?.stop();
     socketModeClient = null;
-    paperclipApiKeyCache = null;
+    invalidatePaperclipApiKeyCache();
   },
 
   async onValidateConfig(config) {

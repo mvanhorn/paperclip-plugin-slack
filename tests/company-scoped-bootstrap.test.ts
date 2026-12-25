@@ -909,8 +909,9 @@ describe("confirmation API key resolution caching", () => {
       await jobs.get("check-issue-interactions")!();
 
       currentKey = "key-v2";
+      // Keep the same secretId to verify explicit cache invalidation on config redelivery
       await host.deliver(COMPANY_A, storedConfig({
-        paperclipApiKeyRef: { type: "secret_ref", secretId: "44444444-4444-4444-4444-444444444444" },
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
         notifyOnRequestConfirmationCreated: true,
       }));
       await jobs.get("check-issue-interactions")!();
@@ -964,6 +965,57 @@ describe("confirmation API key resolution caching", () => {
         "Bearer fresh-key",
         "Bearer fresh-key",
       ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("coalesces overlapping secret lookups and rate-limits repeated 401 refreshes", async () => {
+    const host = buildHost();
+    const jobs = new Map<string, Function>();
+    host.ctx.jobs.register.mockImplementation((key: string, fn: Function) => jobs.set(key, fn));
+    let resolveDeferred: ((v: string) => void) | null = null;
+    let firstBootstrap = true;
+    host.ctx.secrets.resolve.mockImplementation(async (_ref: unknown, options: { configPath: string }) => {
+      if (options.configPath !== "paperclipApiKeyRef") {
+        return options.configPath === "slackSigningSecretRef" ? "signing-secret" : "xoxb-token";
+      }
+      if (firstBootstrap) {
+        firstBootstrap = false;
+        return "revoked-key";
+      }
+      return new Promise<string>((resolve) => {
+        resolveDeferred = resolve;
+      });
+    });
+
+    const issues = [
+      { id: "issue-1", companyId: COMPANY_A, title: "Issue 1", status: "todo" },
+      { id: "issue-2", companyId: COMPANY_A, title: "Issue 2", status: "todo" },
+      { id: "issue-3", companyId: COMPANY_A, title: "Issue 3", status: "todo" },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/interactions")) {
+        return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+      }
+      return { ok: true, status: 200, json: async () => issues };
+    }));
+    try {
+      await definition().setup(host.ctx);
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      expect(countApiKeyResolves(host)).toBe(1);
+
+      // Run scan where all 3 issue interaction calls return 401 and secret still holds revoked-key
+      const scanPromise = jobs.get("check-issue-interactions")!();
+      await new Promise((r) => setTimeout(r, 10));
+      resolveDeferred?.("revoked-key");
+      await scanPromise;
+
+      // Cooldown prevents 401 on issues 2 and 3 from triggering extra secret resolutions
+      expect(countApiKeyResolves(host)).toBe(2);
     } finally {
       vi.unstubAllGlobals();
     }
