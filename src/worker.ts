@@ -132,16 +132,22 @@ type PaperclipApiKeyPendingLookup = {
   promise: Promise<string>;
 };
 
+type PaperclipApiKeyAuthRefreshCooldown = {
+  companyId: string;
+  secretId: string;
+  at: number;
+};
+
 let paperclipApiKeyCache: PaperclipApiKeyCacheEntry | null = null;
 let paperclipApiKeyPending: PaperclipApiKeyPendingLookup | null = null;
 let paperclipApiKeyCacheGeneration = 0;
-let paperclipApiKeyLastAuthRefreshAt = 0;
+let paperclipApiKeyLastAuthRefresh: PaperclipApiKeyAuthRefreshCooldown | null = null;
 
 function invalidatePaperclipApiKeyCache(): void {
   paperclipApiKeyCacheGeneration += 1;
   paperclipApiKeyCache = null;
   paperclipApiKeyPending = null;
-  paperclipApiKeyLastAuthRefreshAt = 0;
+  paperclipApiKeyLastAuthRefresh = null;
 }
 
 /**
@@ -894,9 +900,9 @@ async function resolvePaperclipApiKey(
               key,
               resolvedAt: Date.now(),
             };
-          }
-          if (runtimeHealth.details?.issue === "slack-confirmation-api-key-unresolved") {
-            setRuntimeHealth({ status: "ok" });
+            if (runtimeHealth.details?.issue === "slack-confirmation-api-key-unresolved") {
+              setRuntimeHealth({ status: "ok" });
+            }
           }
           return key;
         }
@@ -905,7 +911,8 @@ async function resolvePaperclipApiKey(
           error: redactSecretRefs(String(err), config.paperclipApiKeyRef), companyId,
         });
       }
-      if (config.notifyOnRequestConfirmationCreated === true &&
+      if (paperclipApiKeyCacheGeneration === generation &&
+          config.notifyOnRequestConfirmationCreated === true &&
           (runtimeHealth.status === "ok" || runtimeHealth.details?.issue === "slack-confirmation-api-key-unresolved")) {
         degradeHealth("Issue-thread confirmations are enabled but paperclipApiKeyRef is missing or could not be resolved. Configure a Paperclip API key secret reference.",
           "slack-confirmation-api-key-unresolved", { companyId });
@@ -934,6 +941,49 @@ async function resolvePaperclipApiKey(
       "slack-confirmation-api-key-unresolved", { companyId });
   }
   return "";
+}
+
+async function refreshPaperclipApiKeyAfterAuthFailure(
+  ctx: PluginContext,
+  config: SlackConfig,
+  companyId: string | undefined,
+  failedKey: string,
+): Promise<string> {
+  const ref = normalizeSecretRef(config.paperclipApiKeyRef);
+  const secretId = ref ? normalizeSecretRefId(ref) : null;
+  if (!ref || !secretId || !companyId) return "";
+
+  const now = Date.now();
+  if (
+    paperclipApiKeyCache &&
+    paperclipApiKeyCache.companyId === companyId &&
+    paperclipApiKeyCache.secretId === secretId &&
+    now - paperclipApiKeyCache.resolvedAt < PAPERCLIP_API_KEY_CACHE_TTL_MS &&
+    paperclipApiKeyCache.key !== failedKey
+  ) {
+    return paperclipApiKeyCache.key;
+  }
+
+  if (
+    paperclipApiKeyPending &&
+    paperclipApiKeyPending.companyId === companyId &&
+    paperclipApiKeyPending.secretId === secretId &&
+    paperclipApiKeyPending.generation === paperclipApiKeyCacheGeneration
+  ) {
+    return paperclipApiKeyPending.promise;
+  }
+
+  if (
+    paperclipApiKeyLastAuthRefresh &&
+    paperclipApiKeyLastAuthRefresh.companyId === companyId &&
+    paperclipApiKeyLastAuthRefresh.secretId === secretId &&
+    now - paperclipApiKeyLastAuthRefresh.at < PAPERCLIP_API_KEY_AUTH_REFRESH_COOLDOWN_MS
+  ) {
+    return "";
+  }
+
+  paperclipApiKeyLastAuthRefresh = { companyId, secretId, at: now };
+  return resolvePaperclipApiKey(ctx, config, companyId, { forceRefresh: true });
 }
 
 type PaperclipApiFetchOptions = {
@@ -966,14 +1016,10 @@ async function fetchPaperclipApi(
 
   const response = await fetch(url, { ...init, headers: buildHeaders(apiKey) });
   if (response.status === 401 || response.status === 403) {
-    const now = Date.now();
-    if (now - paperclipApiKeyLastAuthRefreshAt >= PAPERCLIP_API_KEY_AUTH_REFRESH_COOLDOWN_MS) {
-      paperclipApiKeyLastAuthRefreshAt = now;
-      const refreshed = await resolvePaperclipApiKey(ctx, config, companyId, { forceRefresh: true });
-      if (refreshed && refreshed !== apiKey) {
-        options.onApiKeyRefreshed?.(refreshed);
-        return fetch(url, { ...init, headers: buildHeaders(refreshed) });
-      }
+    const refreshed = await refreshPaperclipApiKeyAfterAuthFailure(ctx, config, companyId, apiKey);
+    if (refreshed && refreshed !== apiKey) {
+      options.onApiKeyRefreshed?.(refreshed);
+      return fetch(url, { ...init, headers: buildHeaders(refreshed) });
     }
   }
   return response;
