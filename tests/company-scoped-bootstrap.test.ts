@@ -809,3 +809,163 @@ describe("confirmation credential diagnostic ownership", () => {
     } finally { vi.unstubAllGlobals(); }
   });
 });
+
+describe("confirmation API key resolution caching", () => {
+  const countApiKeyResolves = (host: ReturnType<typeof buildHost>) =>
+    host.ctx.secrets.resolve.mock.calls.filter((call: any[]) => call[1]?.configPath === "paperclipApiKeyRef").length;
+
+  it("resolves paperclipApiKeyRef once across bootstrap and repeated multi-issue scans within TTL", async () => {
+    const host = buildHost();
+    const jobs = new Map<string, Function>();
+    host.ctx.jobs.register.mockImplementation((key: string, fn: Function) => jobs.set(key, fn));
+    const issues = Array.from({ length: 25 }, (_, i) => ({
+      id: `issue-${i + 1}`,
+      companyId: COMPANY_A,
+      title: `Issue ${i + 1}`,
+      status: "in_progress",
+    }));
+    const fetchMock = vi.fn(async (url: string) => ({
+      ok: true,
+      status: 200,
+      json: async () => (url.includes("/interactions") ? [] : issues),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await definition().setup(host.ctx);
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      expect(countApiKeyResolves(host)).toBe(1);
+
+      const job = jobs.get("check-issue-interactions")!;
+      await job();
+      await job();
+
+      // 2 scans * (1 list + 25 issue interaction fetches) = 52 API calls, still only 1 secret resolution
+      expect(fetchMock).toHaveBeenCalledTimes(52);
+      expect(countApiKeyResolves(host)).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("re-resolves once per scan after the cache TTL expires instead of per API call", async () => {
+    vi.useFakeTimers();
+    const host = buildHost();
+    const jobs = new Map<string, Function>();
+    host.ctx.jobs.register.mockImplementation((key: string, fn: Function) => jobs.set(key, fn));
+    const issues = Array.from({ length: 10 }, (_, i) => ({
+      id: `issue-${i + 1}`,
+      companyId: COMPANY_A,
+      title: `Issue ${i + 1}`,
+      status: "todo",
+    }));
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => ({
+      ok: true,
+      status: 200,
+      json: async () => (url.includes("/interactions") ? [] : issues),
+    })));
+    try {
+      await definition().setup(host.ctx);
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      const job = jobs.get("check-issue-interactions")!;
+      await job();
+      expect(countApiKeyResolves(host)).toBe(1);
+
+      vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+      await job();
+      // Only 1 refresh for the whole 10-issue scan (list + 10 interaction calls), not 12
+      expect(countApiKeyResolves(host)).toBe(2);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("invalidates cached API key on config redelivery", async () => {
+    const host = buildHost();
+    const jobs = new Map<string, Function>();
+    host.ctx.jobs.register.mockImplementation((key: string, fn: Function) => jobs.set(key, fn));
+    let currentKey = "key-v1";
+    host.ctx.secrets.resolve.mockImplementation(async (_ref: unknown, options: { configPath: string }) => {
+      if (options.configPath === "paperclipApiKeyRef") return currentKey;
+      return options.configPath === "slackSigningSecretRef" ? "signing-secret" : "xoxb-token";
+    });
+    const seenAuthHeaders: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      seenAuthHeaders.push(new Headers(init?.headers).get("Authorization") ?? "");
+      return { ok: true, status: 200, json: async () => [] };
+    }));
+    try {
+      await definition().setup(host.ctx);
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      await jobs.get("check-issue-interactions")!();
+
+      currentKey = "key-v2";
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: "44444444-4444-4444-4444-444444444444" },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      await jobs.get("check-issue-interactions")!();
+
+      expect(seenAuthHeaders).toEqual(["Bearer key-v1", "Bearer key-v2"]);
+      expect(countApiKeyResolves(host)).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("refreshes the cached key and retries once on HTTP 401 when the secret rotated without a config save", async () => {
+    const host = buildHost();
+    const jobs = new Map<string, Function>();
+    host.ctx.jobs.register.mockImplementation((key: string, fn: Function) => jobs.set(key, fn));
+    let currentKey = "stale-key";
+    host.ctx.secrets.resolve.mockImplementation(async (_ref: unknown, options: { configPath: string }) => {
+      if (options.configPath === "paperclipApiKeyRef") return currentKey;
+      return options.configPath === "slackSigningSecretRef" ? "signing-secret" : "xoxb-token";
+    });
+    const issues = [
+      { id: "issue-1", companyId: COMPANY_A, title: "Issue 1", status: "todo" },
+      { id: "issue-2", companyId: COMPANY_A, title: "Issue 2", status: "todo" },
+    ];
+    const authHeaders: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const auth = new Headers(init?.headers).get("Authorization") ?? "";
+      authHeaders.push(auth);
+      if (auth === "Bearer stale-key") {
+        return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+      }
+      return { ok: true, status: 200, json: async () => (url.includes("/interactions") ? [] : issues) };
+    }));
+    try {
+      await definition().setup(host.ctx);
+      await host.deliver(COMPANY_A, storedConfig({
+        paperclipApiKeyRef: { type: "secret_ref", secretId: SECRET_ID },
+        notifyOnRequestConfirmationCreated: true,
+      }));
+      expect(countApiKeyResolves(host)).toBe(1);
+
+      // Secret rotates in Paperclip without re-saving plugin config
+      currentKey = "fresh-key";
+      await jobs.get("check-issue-interactions")!();
+
+      // First call gets 401 -> force-refreshes once -> retries list -> both issue fetches use fresh-key
+      expect(countApiKeyResolves(host)).toBe(2);
+      expect(authHeaders).toEqual([
+        "Bearer stale-key",
+        "Bearer fresh-key",
+        "Bearer fresh-key",
+        "Bearer fresh-key",
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
